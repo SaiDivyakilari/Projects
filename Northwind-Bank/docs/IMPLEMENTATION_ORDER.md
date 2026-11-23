@@ -10,14 +10,28 @@
    pdfplumber and LangSmith.
 2. **`.env.example` → `.env`**: AWS region, S3 bucket, `DATABASE_URL`, Pinecone and
    LangSmith settings. Never commit `.env`.
-3. **`app/config.py`**: model constants plus a `pydantic-settings` `Settings` class that loads
-   `.env`, so the rest of the code imports `settings.DATABASE_URL` and never calls `os.getenv`
-   directly.
-4. **`infra/schema.sql`**: tables `documents` (with `min_role`, `superseded_by`, `status`),
-   `chat_messages`, `approvals`, `feedback` and `audit_events`. Use `CREATE TABLE IF NOT EXISTS`.
-5. **`app/db.py`**: a psycopg connection pool built from `DATABASE_URL`, plus small query
-   helpers.
-6. **`scripts/init_db.py`**: applies `schema.sql` to RDS and prints the tables it created.
+3. **`app/config.py`**: a `pydantic-settings` `Settings` class with one lowercase field per
+   `.env` variable, plus the model IDs and `EMBED_DIMENSION` as fixed values. `get_settings()`
+   (cached with `lru_cache`) loads `.env` once from the project root (`BASE_DIR / ".env"`).
+   The rest of the code uses `get_settings().database_url` and never calls `os.getenv`.
+   After editing `.env`, open a new terminal: environment variables override the file.
+4. **`infra/schema.sql`**: six tables. `documents` (with `min_role`, `status`, version and
+   effective date), `document_supersessions` (which **sections** a newer document replaces,
+   e.g. NB-CIR-2026-04 → NB-POL-001 §3.2, §5.1), `chat_messages`, `approvals`, `feedback` and
+   `audit_events`. Roles are `teller < ops_officer < compliance`. Use
+   `CREATE TABLE IF NOT EXISTS`.
+5. **`app/db.py`**: a psycopg connection pool built from `DATABASE_URL` (max 5 connections,
+   rows as dicts), plus helpers `fetch_one`, `fetch_all`, `execute`, `get_connection`,
+   `run_sql_file`, `check_connection`, `close_pool` and `audit_event` (validates the event
+   type; pass `conn=` to write it in the same transaction as the change it records).
+6. **`scripts/init_db.py`**: checks the connection, applies `schema.sql`, and prints each
+   table with its column, index and row counts. Exits non-zero if a table is missing.
+   Before running it, RDS must be reachable: **Publicly accessible = Yes** and a security
+   group inbound rule for your current IP on 5432 (SETUP.md step 6).
+   - **Verify the tables** in a database client, not the AWS console: the VS Code
+     **PostgreSQL** extension (by Microsoft), pgAdmin or DBeaver. Connect with the full RDS
+     endpoint (no `:5432` in the server name), user `postgres`, database `northwind`,
+     SSL `require` (SETUP.md step 9).
 7. **`app/aws.py`**: boto3 clients, S3 presigned PUT/GET URLs, `embed(text)` (Titan V2 via
    `invoke_model`) and `chat(messages)` (Nova 2 Lite via `converse`).
 8. **`app/vector.py`**: create or connect to the Pinecone index (1024-d, cosine),

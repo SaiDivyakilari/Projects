@@ -108,7 +108,7 @@ aws bedrock list-inference-profiles --region us-east-1 --query "inferenceProfile
 Smoke-test both models:
 
 ```powershell
-python test\test.py
+python testing\Bedrock_model_testing.py
 ```
 
 ---
@@ -173,7 +173,7 @@ filtering works.
 
 | Field | Value |
 |---|---|
-| Engine | PostgreSQL 16 |
+| Engine | PostgreSQL (16 or later; this project runs on 18) |
 | Template | Free tier |
 | DB instance identifier | `northwind-bank` |
 | Master username | `postgres` |
@@ -194,14 +194,58 @@ a server with no `northwind` database on it.
 
 Wait for status **Available** (5–10 minutes).
 
-### Open the firewall
+### Make the database reachable from your laptop
 
-Instance → **Connectivity & security** → security group → **Inbound rules**. You need a
-PostgreSQL (5432) rule with your IP as source. If only an *Outbound* rule is listed, add it:
-**Edit inbound rules → Add rule → PostgreSQL → My IP**.
+Two settings must both be right, or the connection hangs until it times out with no useful
+error. Check them in this order.
 
-Without this the connection hangs until it times out, with no useful error. "My IP" is your
-current address, so the rule needs updating if your network changes.
+#### 1. Public access must be **Yes**
+
+Check: **RDS → Databases → `northwind-bank` → Connectivity & security** tab → under
+*Networking*, **Publicly accessible** must say **Yes**.
+
+If it says **No**, change it:
+
+1. **RDS → Databases** → click `northwind-bank`.
+2. Click the orange **Modify** button (top right).
+3. Scroll to **Connectivity** → expand **Additional configuration**.
+4. Under **Public access**, select **Publicly accessible**.
+5. Click **Continue** at the bottom → choose **Apply immediately** → **Modify DB instance**.
+6. Wait for the status to go from *Modifying* back to **Available** (a few minutes).
+
+You can also tell from your laptop. Look up the endpoint's IP; a private address
+(`172.31.x.x`, `10.x.x.x`) means public access is **off**:
+
+```powershell
+nslookup YOUR-ENDPOINT.us-east-1.rds.amazonaws.com
+```
+
+#### 2. The security group must allow your IP on port 5432
+
+The inbound rule is **not** edited on the RDS page. The *Connected compute resources* panel
+there is only for linking EC2/Lambda; ignore it.
+
+1. **RDS → `northwind-bank` → Connectivity & security** → under *Security*, click the VPC
+   security group link (`northwind-db-sg`). This opens **EC2 → Security Groups**.
+2. Select the group → **Inbound rules** tab → **Edit inbound rules**.
+3. **Add rule → Type: PostgreSQL** (port 5432) → **Source: My IP** → **Save rules**.
+
+Check your current public IP and compare it with the rule's source (`x.x.x.x/32`):
+
+```powershell
+curl https://checkip.amazonaws.com
+```
+
+"My IP" is the address you had when you created the rule. If you change network (home,
+office, mobile hotspot) or your ISP changes your IP, update the rule.
+
+#### Quick test
+
+```powershell
+Test-NetConnection YOUR-ENDPOINT.us-east-1.rds.amazonaws.com -Port 5432
+```
+
+`TcpTestSucceeded : True` means the network is open; then continue to the connection string.
 
 ### Connection string
 
@@ -213,6 +257,14 @@ DATABASE_URL=postgresql://postgres:PASSWORD@YOUR-ENDPOINT.us-east-1.rds.amazonaw
 
 URL-encode any `@ / # : ?` in the password (`@` becomes `%40`). An unencoded `@` makes the URL
 parse wrong and produces a confusing host error.
+
+**No slash after the database name.** Everything between the `/` after the port and the `?` is
+the database name, so a stray slash becomes part of it:
+
+```
+...:5432/northwind?sslmode=require     correct
+...:5432/northwind/?sslmode=require    wrong → FATAL: database "northwind/" does not exist
+```
 
 `DATABASE_URL` is the only database variable the app needs. Do not keep separate username,
 password or database-name variables alongside it — they drift out of sync.
@@ -268,24 +320,62 @@ HITL_ENABLED=true
 MEMORY_TURNS=6
 ```
 
-**Model IDs and the embedding dimension are not in `.env`.** They are constants, not secrets,
-and live in `app/config.py`:
+### How the code reads `.env`
+
+`app/config.py` defines a `Settings` class (pydantic-settings). Every `.env` variable is a
+lowercase field on it — `.env` keys are matched case-insensitively, so `DATABASE_URL` fills
+`database_url`. Read settings through `get_settings()`, never with `os.getenv`:
 
 ```python
-BEDROCK_EMBED_MODEL = "amazon.titan-embed-text-v2:0"
-BEDROCK_CHAT_MODEL = "us.amazon.nova-2-lite-v1:0"
-EMBED_DIMENSION = 1024
+from app.config import get_settings
+
+settings = get_settings()      # .env is read once, then cached (lru_cache)
+settings.database_url
+settings.BEDROCK_CHAT_MODEL
 ```
 
-Import them from there (`from app.config import BEDROCK_CHAT_MODEL`); do not read them with
-`os.getenv`, which returns `None` for variables that are not in `.env`.
+`.env` is located from the project root (`BASE_DIR / ".env"`), so this works whether you run
+from the root, `scripts/` or `testing/`.
 
-Rules for `.env`:
+**Model IDs and the embedding dimension are not in `.env`.** They are not secrets, so their
+values are written in `config.py` (and committed to git):
+
+```python
+BEDROCK_EMBED_MODEL: str = "amazon.titan-embed-text-v2:0"
+BEDROCK_CHAT_MODEL: str = "us.amazon.nova-2-lite-v1:0"
+EMBED_DIMENSION: int = 1024
+```
+
+Changing the model is then a code change that goes through review and the eval gate.
+
+### Rules for `.env`
 
 - **It must be in `.gitignore` before your first commit.** Once pushed, deleting the file
   later does not remove it from git history. Commit `.env.example` instead.
-- One `KEY=value` per line, no spaces around `=`, no spaces inside the key, no surrounding
-  quotes. A trailing space becomes part of the value and will be rejected by the API.
+- One `KEY=value` per line, no spaces inside the key, no surrounding quotes. A trailing space
+  becomes part of the value and will be rejected by the API.
+- Key names must match the `Settings` field names (e.g. `PINECONE_INDEX` → `pinecone_index`).
+  A key with no matching field is silently ignored, and the field keeps its default.
+
+### After editing `.env`, open a new terminal
+
+**Environment variables take priority over `.env`.** VS Code can load `.env` into a terminal's
+environment when the terminal opens. That terminal keeps the **old** values after you edit
+the file, and pydantic-settings uses them instead of the file — so your fix seems to have no
+effect.
+
+Check what the terminal holds:
+
+```powershell
+$env:DATABASE_URL
+```
+
+If it shows an old value, close the terminal and open a new one (**Ctrl+Shift+`**), or clear
+just that variable:
+
+```powershell
+Remove-Item Env:DATABASE_URL
+```
 
 ---
 
@@ -301,19 +391,95 @@ This should print a PostgreSQL version string. Do not continue until it does.
 
 | Symptom | Cause |
 |---|---|
-| Hangs, then times out | Security group inbound rule — step 6 |
+| Hangs, then times out | Public access is **No**, or the security group lacks your current IP — step 6 |
 | `password authentication failed` | Wrong password, or a special character not URL-encoded |
 | `database "northwind" does not exist` | Initial database name was left blank |
 | `could not translate host name` | Endpoint typo, or an unencoded `@` in the password |
+| `database "northwind/" does not exist` | Slash after the database name in `DATABASE_URL` — step 6 |
+| Still failing after fixing `.env` | The terminal holds the old value as an environment variable — open a new terminal (step 8) |
 
-Then create the schema **(planned)**:
+Then create the schema:
 
 ```powershell
 python scripts\init_db.py
 ```
 
-Expected: five tables — `documents`, `chat_messages`, `audit_events`, `approvals`, `feedback`.
-The schema uses `CREATE TABLE IF NOT EXISTS`, so the script is safe to re-run as the schema grows.
+Expected output:
+
+```
+table                    columns  indexes    rows
+-------------------------------------------------
+approvals                     14        2       0
+audit_events                   8        4       0
+chat_messages                  8        2       0
+document_supersessions         4        2       0
+documents                     15        3       0
+feedback                       6        2       0
+
+OK: all 6 tables exist.
+```
+
+The schema uses `CREATE TABLE IF NOT EXISTS`, so the script is safe to re-run: existing
+tables and their data are left alone. It also means an existing table is **not** changed when
+you edit it in `schema.sql`; to add a column later, add an
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...` line to `schema.sql`.
+
+### Viewing the tables
+
+The AWS console does **not** show tables. RDS manages the server only, and its Query Editor
+works with Aurora, not standard RDS PostgreSQL. Use one of these instead.
+
+**1. Quickest — re-run the script.** `python scripts\init_db.py` prints every table with its
+column, index and row counts, and changes nothing that already exists.
+
+**2. Best for browsing — VS Code PostgreSQL extension.**
+
+1. Extensions (**Ctrl+Shift+X**) → search **PostgreSQL** → install the one **by Microsoft**.
+2. Click the elephant icon in the left sidebar → **Add Connection**.
+3. Fill in the values from your `DATABASE_URL`:
+
+   | Field | Value |
+   |---|---|
+   | Server name | your RDS endpoint (`...us-east-1.rds.amazonaws.com`) |
+   | Port | `5432` |
+   | Database | `northwind` |
+   | User | `postgres` |
+   | Password | your RDS password |
+   | SSL mode | **require** |
+
+4. Expand **northwind → Schemas → public → Tables**. Right-click a table → **Select Top 1000**
+   to see its rows.
+
+Common mistakes in the connection form:
+
+| Error | Cause | Fix |
+|---|---|---|
+| `failed to resolve host 'us-east-1.rds.amazonaws.com:5432'` | Server name is incomplete and has the port attached | Use the **full** endpoint, e.g. `northwind-bank.xxxxxxxxxxxx.us-east-1.rds.amazonaws.com`, with no `:5432` and no `https://`. Put `5432` in the **Port** field. Copy it from **RDS → Databases → northwind-bank → Connectivity & security → Endpoint**. |
+| `password authentication failed for user ,` (blank after "user") | The **User name** field is empty | Set **Authentication type: Password** and **User name: `postgres`**, then re-type the password. |
+| `password authentication failed for user "postgres"` | Wrong password | Type the real characters: a `%40` in the URL is `@` in the form. |
+
+If the form keeps failing, switch it to **Connection string** mode and paste your whole
+`DATABASE_URL` from `.env`. It already contains the user, password, database and `sslmode`.
+
+A `password authentication failed` error (with the server IP in the message) is good news for
+the network: it means public access and the security group are working.
+
+**pgAdmin** and **DBeaver** are free desktop alternatives and use the same connection details.
+
+**3. Terminal — `psql`** (requires the PostgreSQL client tools):
+
+```powershell
+psql "YOUR_DATABASE_URL"
+```
+
+```
+\dt               -- list tables
+\d documents      -- columns, constraints and indexes of one table
+\q                -- quit
+```
+
+If a tool can't connect, check that your IP still matches the security group rule
+(`curl https://checkip.amazonaws.com`) — see step 6.
 
 ---
 
@@ -384,7 +550,7 @@ shared environment from another project. If `python -m pip list` shows packages 
 `langchain-groq` or `docling-core`, you are in the wrong environment.
 
 **`ModuleNotFoundError: No module named 'app'`** — run from the project root with
-`python -m <module>`, or add the project root to `sys.path` (see `test/test.py`).
+`python -m <module>`, or add the project root to `sys.path` (see `testing/Bedrock_model_testing.py`).
 
 **`Invalid type for parameter modelId, value: None`** — the model ID was read with
 `os.getenv` but is not in `.env`. Import it from `app.config` instead.

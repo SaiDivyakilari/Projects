@@ -41,17 +41,13 @@ class Settings(BaseSettings): #inheriting the pydantic base settings
     pinecone_region:str='us-east-1'
     pinecone_ready_timeout:int=180
 
-    # PostgreSQL on render
-    database_url:str=''
-    database_password:str=''
-    database_name:str=''
-    database_username:str=''
 
-    #
+
+    # PostgresSQL Database
     db_instance_identifier:str=''
     db_password:str=''
     initial_db:str= ''
-    rds_db_url:str=''
+    database_url:str=''
 
     # LangSmith
     langsmith_tracing:bool= False

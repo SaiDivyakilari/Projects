@@ -3,8 +3,9 @@
 How the Internal Operations Assistant is put together. For installation steps see
 [SETUP.md](SETUP.md); for the release pipeline see [DEPLOYMENT.md](DEPLOYMENT.md).
 
-> **Status:** this describes the target design. At the time of writing only `app/config.py`
-> and the Bedrock smoke test (`test/test.py`) are implemented; the other modules are stubs.
+> **Status:** this describes the target design. Implemented so far: configuration (`app/config.py`),
+> the database layer (`infra/schema.sql`, `app/db.py`, `scripts/init_db.py`) and the Bedrock smoke
+> test (`testing/Bedrock_model_testing.py`). The other modules are stubs.
 
 ---
 
@@ -130,15 +131,27 @@ access control never depends on an LLM's judgement.
 
 ## Data model (PostgreSQL)
 
+Six tables on Amazon RDS (PostgreSQL 18):
+
 | Table | Holds |
 |---|---|
-| `documents` | Registry: `doc_id`, title, S3 key, `min_role`, `superseded_by`, version |
-| `chat_messages` | Conversation turns, used for memory |
-| `audit_events` | Who asked what, which chunks were returned, what was answered |
-| `approvals` | Answers waiting for or decided by a human reviewer |
-| `feedback` | Thumbs up/down and comments on answers |
+| `documents` | Registry: `doc_id`, title, type, owner, version, effective date, `min_role`, classification, S3 key, ingestion `status`, chunk count |
+| `document_supersessions` | Which **sections** of a document a newer one replaces, e.g. `NB-CIR-2026-04` → `NB-POL-001` §3.2, §5.1. `NULL` sections = whole document |
+| `chat_messages` | Conversation turns with sender, user role and citations; used for memory |
+| `approvals` | Answers held for a human reviewer: draft, reason, `pending` / `approved` / `rejected` |
+| `feedback` | Thumbs up/down and comments, one vote per user per answer |
+| `audit_events` | Append-only log: chats, guardrail blocks, approval decisions, uploads, ingests |
 
-The schema lives in `infra/schema.sql` and is applied by `scripts/init_db.py`.
+Roles, lowest to highest: `teller < ops_officer < compliance`, taken from each document's
+ACCESS LEVEL header. `CHECK` constraints reject any other value.
+
+Supersession is a separate table, not a column on `documents`, because a circular usually
+amends a few sections and leaves the rest of the policy in force.
+
+The schema lives in `infra/schema.sql` and is applied by `scripts/init_db.py` (safe to re-run).
+`app/db.py` holds the connection pool and query helpers; `audit_event()` writes to
+`audit_events` and can join the caller's transaction so an action and its audit row are saved
+together.
 
 ---
 
@@ -146,8 +159,11 @@ The schema lives in `infra/schema.sql` and is applied by `scripts/init_db.py`.
 
 | Kind | Where | Examples |
 |---|---|---|
-| Constants | `app/config.py` | `BEDROCK_CHAT_MODEL`, `BEDROCK_EMBED_MODEL`, `EMBED_DIMENSION` |
+| Constants | values written in `app/config.py` | `BEDROCK_CHAT_MODEL`, `BEDROCK_EMBED_MODEL`, `EMBED_DIMENSION` |
 | Secrets and per-environment values | `.env` locally, AWS Secrets Manager in production | `DATABASE_URL`, `PINECONE_API_KEY`, `LANGSMITH_API_KEY` |
+
+Both are fields on the `Settings` class in `app/config.py`, read through `get_settings()`,
+which loads `.env` once and caches the result. Environment variables override `.env`.
 
 `.env.example` lists every variable. `.env` is gitignored.
 
